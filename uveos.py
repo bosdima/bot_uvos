@@ -25,6 +25,9 @@ from dotenv import load_dotenv
 # Загрузка переменных из .env файла
 load_dotenv()
 
+# Создаем глобальный логгер
+logger = logging.getLogger(__name__)
+
 class UVEOSTelegramBot:
     """Telegram бот для поиска и подбора второй переменной УВЭОС"""
     
