@@ -1,647 +1,724 @@
 #!/usr/bin/env python3
 """
-UVEOS Telegram Bot - Основной файл для сервера
-Бот запускается на сервере bothost.ru
-Автоматический поиск и подбор второй переменной УВЭОС
-Каждый час отправляет отчет о прогрессе
+UVEOS Telegram Bot
+Порядок работы:
+  1) Старт → сразу запускается Telegram polling
+  2) Команды принимаются с первой секунды
+  3) /search → health-check сайта → запуск поиска второй переменной УВЭОС
+  4) Ежечасные отчёты, устойчивость к 429/timeout
 """
 
 import os
+import re
 import sys
-import time
 import json
+import time
+import socket
 import logging
-import requests
-import subprocess
 import threading
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional
 from pathlib import Path
-import schedule
+from logging.handlers import RotatingFileHandler
+from typing import Optional, Dict, List
 
-# Импортируем переменные окружения
+import requests
+
+# --- Форсируем IPv4 ---
+import requests.packages.urllib3.util.connection as urllib3_cn
+def _allowed_gai_family():
+    return socket.AF_INET
+urllib3_cn.allowed_gai_family = _allowed_gai_family
+# -----------------------
+
 from dotenv import load_dotenv
-
-# Загрузка переменных из .env файла
 load_dotenv()
 
-# Создаем глобальный логгер
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uveos")
 
-class UVEOSTelegramBot:
-    """Telegram бот для поиска и подбора второй переменной УВЭОС"""
-    
+
+# ============================================================
+# Конфиг
+# ============================================================
+
+class Config:
     def __init__(self):
-        # Загрузка переменных окружения
-        self.bot_token = os.getenv('BOT_TOKEN')
-        self.chat_id = os.getenv('CHAT_ID')
-        self.vin = os.getenv('VIN', 'Z94C241ABJR081114')
-        self.target_url = os.getenv('TARGET_URL', 'https://elpts.ru/uveos/')
-        self.form_identifier = os.getenv('FORM_IDENTIFIER', 'identifier')
-        self.form_iccid = os.getenv('FORM_ICCID', 'iccid')
-        
-        # Настройки поиска
-        self.search_start = int(os.getenv('SEARCH_START', '8970177000026560000'))
-        self.search_end = int(os.getenv('SEARCH_END', '8970177000026569999'))
-        self.search_step = int(os.getenv('SEARCH_STEP', '1000'))
-        
-        # Настройки мониторинга
-        self.check_interval = int(os.getenv('CHECK_INTERVAL', '60'))
-        self.report_interval = int(os.getenv('REPORT_INTERVAL', '3600'))
-        self.max_runtime_hours = int(os.getenv('MAX_RUNTIME_HOURS', '24'))
-        
-        # Настройки агента
-        self.max_retries = int(os.getenv('MAX_RETRIES', '3'))
-        self.timeout = int(os.getenv('TIMEOUT', '30'))
-        self.delay_between_requests = float(os.getenv('DELAY_BETWEEN_REQUESTS', '1.0'))
-        
-        # Настройки логирования
-        self.log_level = os.getenv('LOG_LEVEL', 'INFO')
-        self.log_max_size = int(os.getenv('LOG_MAX_SIZE', '500000'))
-        self.log_backup_count = int(os.getenv('LOG_BACKUP_COUNT', '3'))
-        
-        # Состояние поиска
+        self.bot_token = os.getenv("BOT_TOKEN", "").strip()
+        self.chat_id = os.getenv("CHAT_ID", "").strip()
+        self.vin = os.getenv("VIN", "Z94C241ABJR081114").strip()
+
+        self.target_url = os.getenv("TARGET_URL", "https://elpts.ru/uveos/")
+        self.form_identifier = os.getenv("FORM_IDENTIFIER", "identifier")
+        self.form_iccid = os.getenv("FORM_ICCID", "iccid")
+
+        self.search_start = int(os.getenv("SEARCH_START", "8970177000026560000"))
+        self.search_end = int(os.getenv("SEARCH_END", "8970177000026569999"))
+        self.search_step = int(os.getenv("SEARCH_STEP", "1000"))
+
+        self.report_interval = int(os.getenv("REPORT_INTERVAL", "3600"))
+        self.max_runtime_hours = int(os.getenv("MAX_RUNTIME_HOURS", "24"))
+
+        self.max_retries = int(os.getenv("MAX_RETRIES", "3"))
+        self.timeout = int(os.getenv("TIMEOUT", "30"))
+        self.delay_between_requests = float(os.getenv("DELAY_BETWEEN_REQUESTS", "1.0"))
+
+        self.log_level = os.getenv("LOG_LEVEL", "INFO")
+        self.log_max_size = int(os.getenv("LOG_MAX_SIZE", "500000"))
+        self.log_backup_count = int(os.getenv("LOG_BACKUP_COUNT", "3"))
+
+        self.telegram_proxy = os.getenv("TELEGRAM_PROXY", "").strip()
+        self.auto_start = os.getenv("AUTO_START", "false").strip().lower() in ("1", "true", "yes")
+
+        # Паттерны (замените на реальные под сайт!)
+        self.success_patterns = [
+            r"сведения\s+(?:есть|найдены|о\s+увэос)",
+            r"увэос\s+(?:найден|подтвержден|действителен)",
+            r"идентификатор\s+увэос\s*:",
+            r"iccid\s+(?:найден|подтвержден|действителен)",
+        ]
+        self.fail_patterns = [
+            r"не\s+найден",
+            r"отсутств",
+            r"недействителен",
+            r"ошибка\s+поиска",
+            r"нет\s+сведений",
+        ]
+
+
+# ============================================================
+# Утилиты
+# ============================================================
+
+def setup_logging(cfg: Config):
+    logger.setLevel(getattr(logging, cfg.log_level.upper(), logging.INFO))
+    fmt = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
+    fh = RotatingFileHandler(
+        "uveos_agent.log",
+        maxBytes=cfg.log_max_size,
+        backupCount=cfg.log_backup_count,
+        encoding="utf-8",
+    )
+    fh.setFormatter(fmt)
+    logger.addHandler(fh)
+
+    ch = logging.StreamHandler()
+    ch.setFormatter(fmt)
+    logger.addHandler(ch)
+
+
+def ensure_dirs():
+    for d in ("logs", "results", "temp"):
+        Path(d).mkdir(exist_ok=True)
+
+
+# ============================================================
+# TelegramClient
+# ============================================================
+
+class TelegramClient:
+    def __init__(self, token: str, proxy: str = ""):
+        self.token = token
+        self.base = f"https://api.telegram.org/bot{token}"
+        self.session = requests.Session()
+        if proxy:
+            self.session.proxies = {"https": proxy, "http": proxy}
+            logger.info(f"🌐 Telegram через прокси: {proxy}")
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=10, pool_maxsize=10, max_retries=0
+        )
+        self.session.mount("https://", adapter)
+        self._lock = threading.Lock()
+        self._last_retry_after = 0
+
+    # ---------- отправка ----------
+    def send(self, chat_id: str, text: str, parse_mode: str = "HTML") -> bool:
+        chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)] or [text]
+        ok = True
+        for chunk in chunks:
+            if not self._send_one(chat_id, chunk, parse_mode):
+                ok = False
+        return ok
+
+    def _send_one(self, chat_id: str, text: str, parse_mode: str) -> bool:
+        url = f"{self.base}/sendMessage"
+        for attempt in range(5):
+            try:
+                with self._lock:
+                    r = self.session.post(url, timeout=40, data={
+                        "chat_id": chat_id,
+                        "text": text,
+                        "parse_mode": parse_mode,
+                        "disable_web_page_preview": True,
+                    })
+                if r.status_code == 200:
+                    return True
+                if r.status_code == 429:
+                    try:
+                        retry_after = int(r.json().get("parameters", {}).get("retry_after", 5))
+                    except Exception:
+                        retry_after = 5
+                    logger.warning(f"sendMessage 429, ждём {retry_after}с ({attempt+1}/5)")
+                    time.sleep(retry_after)
+                    continue
+                logger.error(f"sendMessage -> {r.status_code}: {r.text[:200]}")
+                return False
+            except requests.Timeout:
+                logger.warning(f"sendMessage timeout ({attempt+1}/5)")
+                time.sleep(3 * (attempt + 1))
+            except Exception as e:
+                logger.error(f"sendMessage exception: {e}")
+                time.sleep(3)
+        return False
+
+    # ---------- получение ----------
+    def get_updates_once(self, offset: int, long_poll: int = 20) -> Optional[List[Dict]]:
+        """
+        Один вызов getUpdates.
+        - список updates (возможно пустой) — успех
+        - None — ошибка/429 (caller решает, что делать)
+        """
+        url = f"{self.base}/getUpdates"
+        try:
+            with self._lock:
+                r = self.session.post(url, timeout=long_poll + 15, data={
+                    "offset": offset,
+                    "timeout": long_poll,
+                    "allowed_updates": json.dumps(["message"]),
+                })
+            if r.status_code == 200:
+                data = r.json()
+                if data.get("ok"):
+                    return data.get("result", [])
+                return None
+            if r.status_code == 429:
+                try:
+                    retry_after = int(r.json().get("parameters", {}).get("retry_after", 5))
+                except Exception:
+                    retry_after = 5
+                logger.warning(f"getUpdates 429, caller подождёт {retry_after}с")
+                self._last_retry_after = retry_after
+                return None
+            logger.error(f"getUpdates -> {r.status_code}: {r.text[:200]}")
+            return None
+        except requests.Timeout:
+            # нормально для long polling — нет новых сообщений
+            return []
+        except Exception as e:
+            logger.error(f"getUpdates exception: {e}")
+            return None
+
+
+# ============================================================
+# Бот
+# ============================================================
+
+class UVEOSBot:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.tg = TelegramClient(cfg.bot_token, cfg.telegram_proxy)
+
         self.search_running = False
-        self.search_process = None
-        self.start_time = None
-        self.current_iccid = self.search_start
+        self.search_thread: Optional[threading.Thread] = None
+        self.monitor_thread: Optional[threading.Thread] = None
+        self.stop_event = threading.Event()
+
+        self.start_time: Optional[datetime] = None
+        self.current_iccid = cfg.search_start
         self.total_checks = 0
         self.successful_checks = 0
+        self.failed_checks = 0
+        self.last_found_iccid: Optional[str] = None
+        self.session_id: Optional[str] = None
+        self.state_lock = threading.Lock()
+
+        self.update_offset = 0
+        self.allowed_chats = set()
+        if cfg.chat_id:
+            self.allowed_chats.add(str(cfg.chat_id))
+
+        self.site_available = False
+
+        self._load_state()
+
+    # ---------- Состояние поиска ----------
+
+    def _state_path(self) -> Path:
+        return Path("temp/search_state.json")
+
+    def _load_state(self):
+        try:
+            if self._state_path().exists():
+                data = json.loads(self._state_path().read_text(encoding="utf-8"))
+                self.session_id = data.get("session_id")
+                self.current_iccid = int(data.get("current_iccid", self.cfg.search_start))
+                self.total_checks = int(data.get("total_checks", 0))
+                self.successful_checks = int(data.get("successful_checks", 0))
+                self.failed_checks = int(data.get("failed_checks", 0))
+                self.last_found_iccid = data.get("last_found_iccid")
+                st = data.get("start_time")
+                self.start_time = datetime.fromisoformat(st) if st else None
+                logger.info(f"📁 Состояние восстановлено: ICCID={self.current_iccid}")
+        except Exception as e:
+            logger.error(f"Ошибка загрузки состояния: {e}")
+
+    def _save_state(self):
+        with self.state_lock:
+            try:
+                self._state_path().write_text(json.dumps({
+                    "session_id": self.session_id,
+                    "start_time": self.start_time.isoformat() if self.start_time else None,
+                    "current_iccid": self.current_iccid,
+                    "total_checks": self.total_checks,
+                    "successful_checks": self.successful_checks,
+                    "failed_checks": self.failed_checks,
+                    "last_found_iccid": self.last_found_iccid,
+                }, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception as e:
+                logger.error(f"Ошибка сохранения состояния: {e}")
+
+    def _reset_state(self):
+        self.session_id = f"search_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        self.start_time = datetime.now()
+        self.current_iccid = self.cfg.search_start
+        self.total_checks = 0
+        self.successful_checks = 0
+        self.failed_checks = 0
         self.last_found_iccid = None
-        self.session_id = None
-        
-        # Настройка логирования с ротацией
-        self._setup_logging()
-        
-        # Загрузка настроек поиска
-        self._load_search_settings()
-        
-        # Инициализация
-        self._init_directories()
-        logger.info("✅ UVEOS Telegram Bot для поиска УВЭОС инициализирован")
-    
-    def _setup_logging(self):
-        """Настройка логирования с ротацией файлов"""
-        from logging.handlers import RotatingFileHandler
-        
-        # Создаем логгер
-        logger.setLevel(getattr(logging, self.log_level))
-        
-        # Формат логирования
-        formatter = logging.Formatter(
-            '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-        )
-        
-        # Обработчик для основного лога с ротацией
-        log_file = Path('uveos_agent.log')
-        handler = RotatingFileHandler(
-            log_file,
-            maxBytes=self.log_max_size,
-            backupCount=self.log_backup_count,
-            encoding='utf-8'
-        )
-        handler.setFormatter(formatter)
-        logger.addHandler(handler)
-        
-        # Обработчик для консоли
-        console_handler = logging.StreamHandler()
-        console_handler.setFormatter(formatter)
-        logger.addHandler(console_handler)
-    
-    def _init_directories(self):
-        """Инициализация директорий"""
-        # Создаем директории если их нет
-        Path('logs').mkdir(exist_ok=True)
-        Path('results').mkdir(exist_ok=True)
-        Path('temp').mkdir(exist_ok=True)
-    
-    def _load_search_settings(self):
-        """Загрузка настроек поиска из input_data.txt"""
+        self._save_state()
+
+    # ---------- Offset для Telegram ----------
+
+    def _offset_path(self) -> Path:
+        return Path("temp/tg_offset.json")
+
+    def _load_offset(self):
         try:
-            with open('input_data.txt', 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-                
-            for line in lines:
-                line = line.strip()
-                if line and not line.startswith('#'):
-                    # Парсинг настроек
-                    parts = line.split(';')
-                    if len(parts) >= 4:
-                        self.search_start = int(parts[0])
-                        self.search_end = int(parts[1])
-                        self.search_step = int(parts[2])
-                        break
-                        
-            logger.info(f"🔍 Настройки поиска загружены: {self.search_start} - {self.search_end} (шаг: {self.search_step})")
-            
+            if self._offset_path().exists():
+                data = json.loads(self._offset_path().read_text(encoding="utf-8"))
+                self.update_offset = int(data.get("offset", 0))
+                logger.info(f"📁 Telegram offset восстановлен: {self.update_offset}")
         except Exception as e:
-            logger.error(f"❌ Ошибка загрузки настроек поиска: {e}")
-    
-    def _send_telegram_message(self, message: str, parse_mode='HTML'):
-        """Отправка сообщения в Telegram"""
-        if not self.bot_token or not self.chat_id:
-            logger.warning("Токен Telegram или chat_id не настроены")
-            return
-        
-        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
-        data = {
-            'chat_id': self.chat_id,
-            'text': message,
-            'parse_mode': parse_mode
-        }
-        
+            logger.error(f"Ошибка загрузки offset: {e}")
+
+    def _save_offset(self):
         try:
-            response = requests.post(url, data=data, timeout=10)
-            if response.status_code == 200:
-                logger.info("✅ Сообщение отправлено в Telegram")
-            else:
-                logger.error(f"❌ Ошибка отправки сообщения: {response.status_code}")
-        except Exception as e:
-            logger.error(f"❌ Ошибка отправки в Telegram: {e}")
-    
-    def _check_iccid(self, iccid: str) -> Dict:
-        """Проверка ICCID на сайте УВЭОС"""
-        try:
-            # Создание сессии
-            session = requests.Session()
-            
-            # Заголовки для имитации браузера
-            headers = {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-                'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
-                'Accept-Encoding': 'gzip, deflate, br',
-                'Connection': 'keep-alive',
-                'Referer': self.target_url,
-                'Origin': 'https://elpts.ru'
-            }
-            
-            # Данные формы
-            form_data = {
-                self.form_identifier: self.vin,
-                self.form_iccid: iccid
-            }
-            
-            # Отправка запроса
-            response = session.post(
-                self.target_url,
-                data=form_data,
-                headers=headers,
-                timeout=self.timeout
+            self._offset_path().write_text(
+                json.dumps({"offset": self.update_offset}), encoding="utf-8"
             )
-            
-            # Анализ ответа
-            result = {
-                'iccid': iccid,
-                'vin': self.vin,
-                'timestamp': datetime.now().isoformat(),
-                'status_code': response.status_code,
-                'success': False,
-                'error': None
-            }
-            
-            if response.status_code == 200:
-                content = response.text.lower()
-                
-                # Проверка на успех
-                success_keywords = [
-                    'сведения есть', 'сведения найдены', 'успешно', 'найден', 
-                    'действителен', 'подтвержден', 'ok', 'success', 
-                    'valid', 'confirmed', 'сведения о'
-                ]
-                
-                success = any(keyword in content for keyword in success_keywords)
-                result['success'] = success
-                
-                if success:
-                    result['message'] = '✅ Найден'
-                    self.last_found_iccid = iccid
-                else:
-                    result['message'] = '❌ Не найден'
-            else:
-                result['error'] = f"HTTP {response.status_code}"
-                result['message'] = f"❌ Ошибка {response.status_code}"
-            
-            # Сохранение результата
-            self._save_result(result)
-            
-            return result
-            
         except Exception as e:
-            error_msg = f"❌ Ошибка проверки ICCID {iccid}: {e}"
-            logger.error(error_msg)
-            
-            result = {
-                'iccid': iccid,
-                'vin': self.vin,
-                'timestamp': datetime.now().isoformat(),
-                'status_code': 0,
-                'success': False,
-                'error': str(e),
-                'message': '❌ Ошибка'
-            }
-            
-            self._save_result(result)
-            return result
-    
+            logger.error(f"Ошибка сохранения offset: {e}")
+
+    # ---------- Health-check сайта ----------
+
+    def _check_site_available(self) -> bool:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+        }
+        for attempt in range(1, 4):
+            try:
+                r = requests.get(
+                    self.cfg.target_url,
+                    headers=headers,
+                    timeout=self.cfg.timeout,
+                    allow_redirects=True,
+                )
+                if 200 <= r.status_code < 400:
+                    logger.info(f"🌐 Сайт доступен (HTTP {r.status_code})")
+                    return True
+                logger.warning(f"🌐 Сайт ответил HTTP {r.status_code} (попытка {attempt}/3)")
+            except requests.Timeout:
+                logger.warning(f"🌐 Таймаут до сайта (попытка {attempt}/3)")
+            except Exception as e:
+                logger.warning(f"🌐 Ошибка доступа к сайту: {e} (попытка {attempt}/3)")
+            if attempt < 3:
+                time.sleep(5 * attempt)
+        logger.error("🌐 Сайт недоступен после 3 попыток")
+        return False
+
+    # ---------- Проверка ICCID ----------
+
+    def _analyze_response(self, html: str) -> Optional[bool]:
+        text = html.lower()
+        for pat in self.cfg.fail_patterns:
+            if re.search(pat, text):
+                return False
+        for pat in self.cfg.success_patterns:
+            if re.search(pat, text):
+                return True
+        return None
+
+    def _check_iccid(self, iccid: str) -> Dict:
+        result = {
+            "iccid": iccid,
+            "vin": self.cfg.vin,
+            "timestamp": datetime.now().isoformat(),
+            "status_code": 0,
+            "success": False,
+            "found": None,
+            "error": None,
+            "message": "",
+            "snippet": "",
+        }
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+            "Referer": self.cfg.target_url,
+            "Origin": "https://elpts.ru",
+        }
+        form_data = {self.cfg.form_identifier: self.cfg.vin, self.cfg.form_iccid: iccid}
+
+        for attempt in range(1, self.cfg.max_retries + 1):
+            try:
+                r = requests.post(
+                    self.cfg.target_url,
+                    data=form_data,
+                    headers=headers,
+                    timeout=self.cfg.timeout,
+                )
+                result["status_code"] = r.status_code
+                if r.status_code == 200:
+                    found = self._analyze_response(r.text)
+                    result["found"] = found
+                    result["snippet"] = re.sub(r"\s+", " ", r.text)[:300]
+                    if found is True:
+                        result["success"] = True
+                        result["message"] = "✅ Найден"
+                    elif found is False:
+                        result["message"] = "❌ Не найден"
+                    else:
+                        result["message"] = "⚠️ Неоднозначный ответ"
+                    return result
+                result["error"] = f"HTTP {r.status_code}"
+                result["message"] = f"❌ HTTP {r.status_code}"
+            except requests.Timeout:
+                result["error"] = "timeout"
+                result["message"] = "⏱️ Таймаут"
+            except Exception as e:
+                result["error"] = str(e)
+                result["message"] = f"❌ {e}"
+            if attempt < self.cfg.max_retries:
+                time.sleep(min(2 ** attempt, 10))
+        return result
+
     def _save_result(self, result: Dict):
-        """Сохранение результата поиска"""
         try:
-            # Загрузка существующих результатов
-            results_file = 'results/uveos_results.json'
+            path = Path("results/uveos_results.json")
             results = []
-            
-            if os.path.exists(results_file):
-                with open(results_file, 'r', encoding='utf-8') as f:
-                    results = json.load(f)
-            
-            # Добавление нового результата
-            results.append(result)
-            
-            # Сохранение
-            with open(results_file, 'w', encoding='utf-8') as f:
-                json.dump(results, f, ensure_ascii=False, indent=2)
-                
-        except Exception as e:
-            logger.error(f"❌ Ошибка сохранения результата: {e}")
-    
-    def _get_search_progress(self) -> Dict:
-        """Получение прогресса поиска"""
-        try:
-            # Расчет прогресса
-            total_range = self.search_end - self.search_start + 1
-            progress_percent = ((self.current_iccid - self.search_start) / total_range) * 100
-            
-            # Расчет оставшегося времени
-            if self.total_checks > 0:
-                time_per_check = (datetime.now() - self.start_time).total_seconds() / self.total_checks
-                remaining_checks = (self.search_end - self.current_iccid) // self.search_step
-                remaining_time = remaining_checks * time_per_check
-            else:
-                remaining_time = 0
-            
-            progress = {
-                'timestamp': datetime.now().isoformat(),
-                'session_id': self.session_id,
-                'status': 'running' if self.search_running else 'stopped',
-                'vin': self.vin,
-                'current_iccid': self.current_iccid,
-                'total_checks': self.total_checks,
-                'successful_checks': self.successful_checks,
-                'progress_percent': round(progress_percent, 2),
-                'last_found_iccid': self.last_found_iccid,
-                'uptime': (datetime.now() - self.start_time).total_seconds() if self.start_time else 0,
-                'estimated_remaining_time': remaining_time,
-                'search_range': f"{self.search_start} - {self.search_end}",
-                'search_step': self.search_step
-            }
-            
-            return progress
-            
-        except Exception as e:
-            logger.error(f"Ошибка получения прогресса: {e}")
-            return {'status': 'error', 'error': str(e)}
-    
-    def _format_progress_message(self, progress: Dict) -> str:
-        """Форматирование сообщения о прогрессе"""
-        uptime_str = str(timedelta(seconds=int(progress.get('uptime', 0))))
-        remaining_str = str(timedelta(seconds=int(progress.get('estimated_remaining_time', 0))))
-        
-        message = f"""
-🔍 <b>UVEOS Поиск - Прогресс работы</b>
-
-🚗 <b>VIN:</b> {progress.get('vin', self.vin)}
-📊 <b>Сессия:</b> {progress.get('session_id', 'N/A')}
-⏱️ <b>Время работы:</b> {uptime_str}
-⏳ <b>Осталось времени:</b> {remaining_str}
-
-📈 <b>Прогресс:</b> {progress.get('progress_percent', 0)}%
-🔢 <b>Текущий ICCID:</b> {progress.get('current_iccid', 'N/A')}
-📊 <b>Всего проверок:</b> {progress.get('total_checks', 0)}
-✅ <b>Успешных:</b> {progress.get('successful_checks', 0)}
-❌ <b>Ошибок:</b> {progress.get('total_checks', 0) - progress.get('successful_checks', 0)}
-📈 <b>Успешность:</b> {self._calculate_success_rate(progress):.1f}%
-
-🔑 <b>Последний найден:</b> {progress.get('last_found_iccid', 'Нет данных')}
-
-🔢 <b>Диапазон поиска:</b> {progress.get('search_range', 'N/A')}
-📏 <b>Шаг поиска:</b> {progress.get('search_step', 'N/A')}
-
-🔄 <b>Статус:</b> {progress.get('status', 'running')}
-        """
-        
-        return message.strip()
-    
-    def _calculate_success_rate(self, progress: Dict) -> float:
-        """Расчет процента успешных проверок"""
-        total = progress.get('total_checks', 0)
-        successful = progress.get('successful_checks', 0)
-        return (successful / total * 100) if total > 0 else 0.0
-    
-    def _save_search_state(self):
-        """Сохранение состояния поиска"""
-        try:
-            state_file = 'temp/search_state.json'
-            state = {
-                'session_id': self.session_id,
-                'start_time': self.start_time.isoformat() if self.start_time else None,
-                'current_iccid': self.current_iccid,
-                'total_checks': self.total_checks,
-                'successful_checks': self.successful_checks,
-                'last_found_iccid': self.last_found_iccid,
-                'search_running': self.search_running
-            }
-            
-            with open(state_file, 'w', encoding='utf-8') as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-                
-        except Exception as e:
-            logger.error(f"❌ Ошибка сохранения состояния: {e}")
-    
-    def _load_search_state(self):
-        """Загрузка состояния поиска"""
-        try:
-            state_file = 'temp/search_state.json'
-            if os.path.exists(state_file):
-                with open(state_file, 'r', encoding='utf-8') as f:
-                    state = json.load(f)
-                
-                self.session_id = state.get('session_id')
-                self.current_iccid = state.get('current_iccid', self.search_start)
-                self.total_checks = state.get('total_checks', 0)
-                self.successful_checks = state.get('successful_checks', 0)
-                self.last_found_iccid = state.get('last_found_iccid')
-                self.start_time = datetime.fromisoformat(state['start_time']) if state.get('start_time') else None
-                
-                logger.info(f"📁 Состояние поиска восстановлено: ICCID {self.current_iccid}")
-                
-        except Exception as e:
-            logger.error(f"❌ Ошибка загрузки состояния: {e}")
-    
-    def start_search(self):
-        """Запуск поиска"""
-        if self.search_running:
-            self._send_telegram_message("⚠️ Поиск уже запущен!")
-            return
-        
-        # Загрузка предыдущего состояния
-        self._load_search_state()
-        
-        # Если это новая сессия
-        if not self.session_id:
-            self.session_id = f"search_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            self.start_time = datetime.now()
-            self.current_iccid = self.search_start
-            self.total_checks = 0
-            self.successful_checks = 0
-            self.last_found_iccid = None
-        
-        self.search_running = True
-        
-        # Отправка сообщения о запуске
-        message = f"""
-🚀 <b>UVEOS Поиск запущен</b>
-
-🚗 <b>VIN:</b> {self.vin}
-📅 <b>Сессия:</b> {self.session_id}
-⏰ <b>Время запуска:</b> {self.start_time.strftime('%Y-%m-%d %H:%M:%S')}
-🔢 <b>Текущий ICCID:</b> {self.current_iccid}
-
-🔍 Начинаю поиск второй переменной УВЭОС...
-📊 Отчеты будут отправляться каждый час
-        """
-        self._send_telegram_message(message.strip())
-        
-        # Запуск поиска в отдельном потоке
-        search_thread = threading.Thread(target=self._run_search, daemon=True)
-        search_thread.start()
-        
-        # Запуск мониторинга
-        self._start_monitoring()
-        
-        logger.info(f"🚀 Поиск запущен, сессия: {self.session_id}")
-    
-    def _run_search(self):
-        """Основной цикл поиска"""
-        logger.info(f"🔍 Начало поиска с ICCID: {self.current_iccid}")
-        
-        try:
-            while self.search_running and self.current_iccid <= self.search_end:
-                # Проверка ICCID
-                result = self._check_iccid(str(self.current_iccid))
-                
-                # Обновление статистики
-                self.total_checks += 1
-                if result['success']:
-                    self.successful_checks += 1
-                
-                # Логирование
-                logger.info(f"🔑 ICCID {self.current_iccid}: {result['message']}")
-                
-                # Сохранение состояния
-                self._save_search_state()
-                
-                # Переход к следующему ICCID
-                self.current_iccid += self.search_step
-                
-                # Пауза между запросами
-                time.sleep(self.delay_between_requests)
-                
-                # Проверка лимита времени
-                if self.start_time:
-                    runtime = (datetime.now() - self.start_time).total_seconds()
-                    if runtime > self.max_runtime_hours * 3600:
-                        logger.info("⏰ Достигнут лимит времени работы")
-                        self.search_running = False
-                        break
-                
-        except Exception as e:
-            logger.error(f"❌ Ошибка в цикле поиска: {e}")
-            self.search_running = False
-        
-        # Завершение поиска
-        self._complete_search()
-    
-    def _complete_search(self):
-        """Завершение поиска"""
-        self.search_running = False
-        
-        # Финальный отчет
-        progress = self._get_search_progress()
-        message = f"""
-🎉 <b>UVEOS Поиск завершен</b>
-
-🚗 <b>VIN:</b> {progress.get('vin', self.vin)}
-📅 <b>Сессия:</b> {progress.get('session_id', 'N/A')}
-⏰ <b>Время завершения:</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-📊 <b>Общее время работы:</b> {str(timedelta(seconds=int(progress.get('uptime', 0))))}
-
-📈 <b>Итоги:</b>
-🔢 <b>Всего проверено:</b> {progress.get('total_checks', 0)}
-✅ <b>Успешных:</b> {progress.get('successful_checks', 0)}
-📈 <b>Успешность:</b> {self._calculate_success_rate(progress):.1f}%
-
-🔑 <b>Последний найден:</b> {progress.get('last_found_iccid', 'Нет данных')}
-🔢 <b>Последний проверен:</b> {progress.get('current_iccid', 'N/A')}
-
-🎯 <b>Диапазон поиска:</b> {progress.get('search_range', 'N/A')}
-        """
-        self._send_telegram_message(message.strip())
-        
-        logger.info("🎉 Поиск завершен")
-    
-    def _start_monitoring(self):
-        """Запуск мониторинга поиска"""
-        def monitor():
-            while self.search_running:
+            if path.exists():
                 try:
-                    # Отправка прогресса каждый час
-                    progress = self._get_search_progress()
-                    if progress.get('status') != 'error':
-                        message = self._format_progress_message(progress)
-                        self._send_telegram_message(message)
-                    
-                    # Ожидание следующей проверки
-                    time.sleep(self.report_interval)
-                    
-                except Exception as e:
-                    logger.error(f"Ошибка мониторинга: {e}")
-                    time.sleep(60)
-            
-            # Сообщение о завершении
-            if not self.search_running:
-                progress = self._get_search_progress()
-                message = f"""
-🛑 <b>UVEOS Поиск остановлен</b>
-
-🚗 <b>VIN:</b> {progress.get('vin', self.vin)}
-⏰ <b>Время остановки:</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-📊 <b>Общее время работы:</b> {str(timedelta(seconds=int(progress.get('uptime', 0))))}
-🔢 <b>Последний проверен:</b> {progress.get('current_iccid', 'N/A')}
-        """
-                self._send_telegram_message(message.strip())
-        
-        # Запуск мониторинга в отдельном потоке
-        monitor_thread = threading.Thread(target=monitor, daemon=True)
-        monitor_thread.start()
-    
-    def stop_search(self):
-        """Остановка поиска"""
-        if not self.search_running:
-            self._send_telegram_message("⚠️ Поиск не запущен!")
-            return
-        
-        try:
-            self.search_running = False
-            
-            # Сообщение об остановке
-            progress = self._get_search_progress()
-            message = f"""
-🛑 <b>UVEOS Поиск остановлен</b>
-
-🚗 <b>VIN:</b> {progress.get('vin', self.vin)}
-⏰ <b>Время остановки:</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-📊 <b>Общее время работы:</b> {str(timedelta(seconds=int(progress.get('uptime', 0))))}
-🔢 <b>Последний проверен:</b> {progress.get('current_iccid', 'N/A')}
-        """
-            self._send_telegram_message(message.strip())
-            
-            logger.info("🛑 Поиск остановлен")
-            
+                    results = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    results = []
+            results.append(result)
+            if len(results) > 5000:
+                results = results[-5000:]
+            path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception as e:
-            logger.error(f"❌ Ошибка остановки поиска: {e}")
-            self._send_telegram_message(f"❌ Ошибка остановки поиска: {e}")
-    
-    def get_status(self):
-        """Получение текущего статуса"""
-        progress = self._get_search_progress()
-        
-        status_message = f"""
-📊 <b>Текущий статус UVEOS поиска</b>
+            logger.error(f"Ошибка сохранения результата: {e}")
 
-🚗 <b>VIN:</b> {progress.get('vin', self.vin)}
-🤖 <b>Статус:</b> {'Поиск запущен' if self.search_running else 'Остановлен'}
-⏱️ <b>Время работы:</b> {str(timedelta(seconds=int(progress.get('uptime', 0))))}
-📈 <b>Прогресс:</b> {progress.get('progress_percent', 0)}%
-🔢 <b>Текущий ICCID:</b> {progress.get('current_iccid', 'N/A')}
-📊 <b>Всего проверок:</b> {progress.get('total_checks', 0)}
-✅ <b>Успешных:</b> {progress.get('successful_checks', 0)}
-📈 <b>Успешность:</b> {self._calculate_success_rate(progress):.1f}%
+    # ---------- Запуск / остановка поиска ----------
 
-🔑 <b>Последний найден:</b> {progress.get('last_found_iccid', 'Нет данных')}
-🔢 <b>Диапазон поиска:</b> {progress.get('search_range', 'N/A')}
-        """
-        
-        self._send_telegram_message(status_message.strip())
-    
-    def run(self):
-        """Основной метод запуска"""
-        logger.info("🚀 Запуск UVEOS Telegram Bot для поиска УВЭОС")
-        
-        # Проверка конфигурации
-        if not self.bot_token or self.bot_token == "your_telegram_bot_token_here":
-            logger.error("❌ Токен Telegram бота не настроен!")
-            print("❌ Токен Telegram бота не настроен!")
-            print("📝 Пожалуйста, настройте файл .env")
-            return
-        
-        if not self.chat_id or self.chat_id == "your_telegram_chat_id_here":
-            logger.error("❌ Chat ID Telegram не настроен!")
-            print("❌ Chat ID Telegram не настроен!")
-            print("📝 Пожалуйста, настройте файл .env")
-            return
-        
-        # Сообщение о запуске
-        start_message = f"""
-🚀 <b>UVEOS Telegram Bot для поиска УВЭОС запущен</b>
+    def start_search(self, chat_id: Optional[str] = None) -> str:
+        if self.search_running:
+            return "⚠️ Поиск уже запущен."
 
-🚗 <b>VIN:</b> {self.vin}
-⏰ <b>Время запуска:</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-📅 <b>Дата:</b> {datetime.now().strftime('%Y-%m-%d')}
+        logger.info("🌐 Проверка доступности сайта перед запуском поиска...")
+        if not self._check_site_available():
+            self.site_available = False
+            self._broadcast("⚠️ Сайт недоступен. Поиск не запущен. Попробуйте /search позже.", chat_id)
+            return "⚠️ Сайт недоступен."
 
-🔍 Бот готов к поиску второй переменной УВЭОС!
-📊 Прогресс будет отправляться каждый час
-🔄 Автоматическое восстановление после перезапуска
-💾 Состояние поиска сохраняется автоматически
+        self.site_available = True
 
-📁 Файлы:
-📄 uveos_agent.log - логи (ограничение 500 КБ)
-📊 results/uveos_results.json - результаты поиска
-📁 temp/search_state.json - состояние поиска
-        """
-        self._send_telegram_message(start_message.strip())
-        
-        # Запуск основного цикла
-        self._main_loop()
-    
-    def _main_loop(self):
-        """Основной цикл работы"""
+        if self.current_iccid > self.cfg.search_end or self.session_id is None:
+            self._reset_state()
+
+        self.search_running = True
+        self.stop_event.clear()
+
+        self.search_thread = threading.Thread(target=self._run_search, daemon=True)
+        self.search_thread.start()
+
+        self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self.monitor_thread.start()
+
+        msg = (
+            f"🚀 <b>Поиск запущен</b>\n\n"
+            f"🌐 Сайт доступен\n"
+            f"🚗 VIN: <code>{self.cfg.vin}</code>\n"
+            f"📅 Сессия: {self.session_id}\n"
+            f"🔢 Старт с ICCID: <code>{self.current_iccid}</code>\n"
+            f"🎯 Диапазон: {self.cfg.search_start} – {self.cfg.search_end} (шаг {self.cfg.search_step})\n"
+            f"⏰ Отчёты каждые {self.cfg.report_interval // 60} мин."
+        )
+        self._broadcast(msg, chat_id)
+        logger.info(f"🚀 Поиск запущен, сессия {self.session_id}")
+        return "🚀 Поиск запущен."
+
+    def stop_search(self, chat_id: Optional[str] = None) -> str:
+        if not self.search_running:
+            return "⚠️ Поиск не запущен."
+        self.search_running = False
+        self.stop_event.set()
+        msg = (
+            f"🛑 <b>Поиск остановлен</b>\n\n"
+            f"🔢 Последний проверен: <code>{self.current_iccid}</code>\n"
+            f"📊 Всего проверок: {self.total_checks}\n"
+            f"✅ Найдено: {self.successful_checks}\n"
+            f"❌ Не найдено: {self.failed_checks}"
+        )
+        self._broadcast(msg, chat_id)
+        logger.info("🛑 Поиск остановлен пользователем")
+        return "🛑 Поиск остановлен."
+
+    def _run_search(self):
+        logger.info(f"🔍 Цикл поиска стартовал с {self.current_iccid}")
         try:
-            # Бесконечный цикл
+            while self.search_running and self.current_iccid <= self.cfg.search_end:
+                if self.stop_event.is_set():
+                    break
+
+                iccid = str(self.current_iccid)
+                result = self._check_iccid(iccid)
+                self._save_result(result)
+
+                with self.state_lock:
+                    self.total_checks += 1
+                    if result["found"] is True:
+                        self.successful_checks += 1
+                        self.last_found_iccid = iccid
+                    elif result["found"] is False:
+                        self.failed_checks += 1
+
+                logger.info(f"🔑 ICCID {iccid}: {result['message']}")
+
+                self.current_iccid += self.cfg.search_step
+                self._save_state()
+
+                if self.start_time and (datetime.now() - self.start_time).total_seconds() > self.cfg.max_runtime_hours * 3600:
+                    logger.warning("⏰ Достигнут лимит времени")
+                    break
+
+                if self.stop_event.wait(self.cfg.delay_between_requests):
+                    break
+
+        except Exception as e:
+            logger.exception(f"Ошибка в цикле поиска: {e}")
+        finally:
+            self.search_running = False
+            self._save_state()
+            self._on_search_finished()
+
+    def _on_search_finished(self):
+        if self.current_iccid > self.cfg.search_end:
+            logger.info("🎉 Диапазон пройден полностью")
+        self._broadcast(self._build_finish_message())
+
+    # ---------- Отчёты ----------
+
+    def _progress(self) -> Dict:
+        total_range = max(1, self.cfg.search_end - self.cfg.search_start + 1)
+        done = max(0, self.current_iccid - self.cfg.search_start)
+        percent = min(100.0, done / total_range * 100)
+        uptime = (datetime.now() - self.start_time).total_seconds() if self.start_time else 0
+        return {
+            "session_id": self.session_id,
+            "vin": self.cfg.vin,
+            "current_iccid": self.current_iccid,
+            "total_checks": self.total_checks,
+            "successful_checks": self.successful_checks,
+            "failed_checks": self.failed_checks,
+            "percent": round(percent, 2),
+            "uptime": int(uptime),
+            "last_found_iccid": self.last_found_iccid,
+            "running": self.search_running,
+        }
+
+    def _build_progress_message(self) -> str:
+        p = self._progress()
+        uptime = str(timedelta(seconds=p["uptime"]))
+        rate = (p["successful_checks"] / p["total_checks"] * 100) if p["total_checks"] else 0.0
+        return (
+            f"🔍 <b>UVEOS Поиск — прогресс</b>\n\n"
+            f"🚗 VIN: <code>{p['vin']}</code>\n"
+            f"📅 Сессия: {p['session_id']}\n"
+            f"⏱️ В работе: {uptime}\n"
+            f"📈 Прогресс: {p['percent']}%\n"
+            f"🔢 Текущий ICCID: <code>{p['current_iccid']}</code>\n"
+            f"📊 Проверок: {p['total_checks']}\n"
+            f"✅ Найдено: {p['successful_checks']}\n"
+            f"❌ Не найдено: {p['failed_checks']}\n"
+            f"📈 Успешность: {rate:.2f}%\n"
+            f"🔑 Последний найден: <code>{p['last_found_iccid'] or '—'}</code>\n"
+            f"🎯 Диапазон: {self.cfg.search_start} – {self.cfg.search_end} (шаг {self.cfg.search_step})\n"
+            f"🔄 Статус: {'running' if p['running'] else 'stopped'}"
+        )
+
+    def _build_finish_message(self) -> str:
+        p = self._progress()
+        rate = (p["successful_checks"] / p["total_checks"] * 100) if p["total_checks"] else 0.0
+        return (
+            f"🎉 <b>UVEOS Поиск завершён</b>\n\n"
+            f"🚗 VIN: <code>{p['vin']}</code>\n"
+            f"📅 Сессия: {p['session_id']}\n"
+            f"⏱️ Всего работали: {str(timedelta(seconds=p['uptime']))}\n\n"
+            f"📈 Итоги:\n"
+            f"🔢 Проверено: {p['total_checks']}\n"
+            f"✅ Найдено: {p['successful_checks']}\n"
+            f"❌ Не найдено: {p['failed_checks']}\n"
+            f"📈 Успешность: {rate:.2f}%\n\n"
+            f"🔑 Последний найден: <code>{p['last_found_iccid'] or '—'}</code>\n"
+            f"🎯 Диапазон: {self.cfg.search_start} – {self.cfg.search_end}"
+        )
+
+    def _monitor_loop(self):
+        while self.search_running:
+            if self.stop_event.wait(self.cfg.report_interval):
+                break
+            if not self.search_running:
+                break
+            self._broadcast(self._build_progress_message())
+
+    # ---------- Рассылка ----------
+
+    def _broadcast(self, text: str, chat_id: Optional[str] = None):
+        targets = {chat_id} if chat_id else (self.allowed_chats or set())
+        if not targets:
+            logger.warning("Нет chat_id для отправки")
+            return
+        for cid in targets:
+            self.tg.send(cid, text)
+
+    # ---------- Обработка команд ----------
+
+    def _handle_command(self, chat_id: str, text: str):
+        cmd = text.strip().split()[0].lower() if text.strip() else ""
+        cmd = cmd.split("@")[0]
+
+        if cmd == "/start":
+            self.tg.send(chat_id, (
+                "👋 <b>UVEOS Bot</b>\n\n"
+                f"🚗 VIN: <code>{self.cfg.vin}</code>\n"
+                f"🎯 Диапазон: {self.cfg.search_start} – {self.cfg.search_end}\n"
+                f"📏 Шаг: {self.cfg.search_step}\n"
+                f"🌐 Сайт: {'доступен' if self.site_available else 'не проверен'}\n\n"
+                "Команды:\n"
+                "/search — проверить сайт и запустить поиск\n"
+                "/stop — остановить поиск\n"
+                "/status — статус\n"
+                "/report — отчёт сейчас\n"
+                "/help — помощь"
+            ))
+        elif cmd in ("/search", "/run"):
+            self.start_search(chat_id)
+        elif cmd == "/stop":
+            self.stop_search(chat_id)
+        elif cmd == "/status":
+            self.tg.send(chat_id, self._build_progress_message())
+        elif cmd == "/report":
+            self.tg.send(chat_id, self._build_progress_message())
+        elif cmd == "/help":
+            self.tg.send(chat_id, (
+                "📖 <b>Команды</b>\n"
+                "/search — health-check сайта + запуск поиска\n"
+                "/stop — остановить\n"
+                "/status — текущий статус\n"
+                "/report — отчёт сейчас\n"
+            ))
+        else:
+            self.tg.send(chat_id, f"❓ Неизвестная команда: <code>{cmd}</code>\n/help — список команд")
+
+    # ---------- Polling ----------
+
+    def _polling_loop(self):
+        logger.info("📡 Telegram polling запущен")
+        self._load_offset()
+        while True:
+            try:
+                updates = self.tg.get_updates_once(self.update_offset, long_poll=20)
+
+                if updates is None:
+                    retry_after = getattr(self.tg, "_last_retry_after", 5)
+                    self.tg._last_retry_after = 0
+                    wait = max(3, retry_after)
+                    logger.warning(f"polling: ждём {wait}с из-за ошибки Telegram")
+                    time.sleep(wait)
+                    continue
+
+                for upd in updates:
+                    self.update_offset = max(self.update_offset, upd["update_id"] + 1)
+                    self._save_offset()
+                    msg = upd.get("message") or {}
+                    chat_id = str(msg.get("chat", {}).get("id", ""))
+                    text = msg.get("text", "")
+                    if not chat_id or not text:
+                        continue
+                    if self.allowed_chats and chat_id not in self.allowed_chats:
+                        self.tg.send(chat_id, "⛔ Доступ запрещён.")
+                        continue
+                    if text.startswith("/"):
+                        try:
+                            self._handle_command(chat_id, text)
+                        except Exception as e:
+                            logger.exception(f"Ошибка обработки команды: {e}")
+                            self.tg.send(chat_id, f"❌ Ошибка: {e}")
+
+                if not updates:
+                    time.sleep(0.5)
+
+            except Exception as e:
+                logger.error(f"Polling error: {e}")
+                time.sleep(3)
+
+    # ---------- Стартовая последовательность ----------
+
+    def _startup_sequence(self):
+        logger.info("🏁 Стартовая последовательность")
+        if self.cfg.auto_start:
+            logger.info("⚙️ AUTO_START=true → запускаю поиск")
+            self.start_search()
+        else:
+            logger.info("ℹ️ Автопоиск отключён. Отправьте /search в Telegram.")
+
+    # ---------- run ----------
+
+    def run(self):
+        if not self.cfg.bot_token:
+            logger.error("BOT_TOKEN не задан")
+            sys.exit(1)
+        if not self.cfg.chat_id:
+            logger.warning("CHAT_ID не задан — бот будет отвечать любому, кто напишет")
+
+        # 1) Сначала polling — команды принимаются с первой секунды
+        threading.Thread(target=self._polling_loop, daemon=True).start()
+        logger.info("📡 Polling запущен, команды принимаются")
+
+        time.sleep(2)
+
+        # 2) Затем стартовая последовательность (health-check + опц. автопоиск)
+        threading.Thread(target=self._startup_sequence, daemon=True).start()
+
+        try:
             while True:
-                time.sleep(60)  # Проверка каждую минуту
-                
-                # Автоматический поиск если не запущен
-                if not self.search_running:
-                    logger.info("🔄 Автоматический запуск поиска")
-                    self.start_search()
-                    
+                time.sleep(3600)
         except KeyboardInterrupt:
             logger.info("👋 Прервано пользователем")
-            if self.search_running:
-                self.stop_search()
-        except Exception as e:
-            logger.error(f"Критическая ошибка: {e}")
-            self._send_telegram_message(f"❌ Критическая ошибка: {e}")
+            self.stop_search()
+
 
 def main():
-    """Главная функция"""
-    try:
-        bot = UVEOSTelegramBot()
-        bot.run()
-    except Exception as e:
-        logger.error(f"Критическая ошибка: {e}")
-        print(f"❌ Критическая ошибка: {e}")
+    ensure_dirs()
+    cfg = Config()
+    setup_logging(cfg)
+    logger.info("✅ Конфиг загружен")
+    bot = UVEOSBot(cfg)
+    bot.run()
+
 
 if __name__ == "__main__":
     main()
